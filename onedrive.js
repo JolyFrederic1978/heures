@@ -8,6 +8,12 @@ const OneDrive = (() => {
 
   class NeedLogin extends Error { constructor() { super('Connexion OneDrive requise.'); } }
 
+  // Microsoft limite à 24 h la connexion d'une application web (SPA) : le jeton d'actualisation ne peut pas être prolongé
+  // (AADSTS700084), il faut repasser par la page Microsoft. Comme la session Microsoft du navigateur est encore ouverte,
+  // ce passage est automatique (aucune saisie) : voir reauth et renewSoon. Bogue du 28/12 : « Jeton du serveur : AADSTS700084 » en boucle.
+  const RT_LIFE = 24 * 3600e3, RK = 'heures.reauth';
+  const expiredGrant = (m = '') => /AADSTS700084|AADSTS70008\b|AADSTS50173|AADSTS50078|AADSTS50076|invalid_grant|interaction_required|login_required/.test(m);
+
   const redirectUri = () => new URL('./', location.href).href;
   const authBase = () => `https://login.microsoftonline.com/${cfg().tenant || 'organizations'}/oauth2/v2.0`;
   const b64url = buf => btoa(String.fromCharCode(...new Uint8Array(buf))).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
@@ -15,12 +21,12 @@ const OneDrive = (() => {
 
   // extra : permission en plus, demandée sur la page Microsoft (ex. agenda Outlook).
   // pick : Microsoft affiche le choix du compte au lieu de reprendre en silence celui déjà connecté (SSO).
-  async function login(extra = '', pick = false) {
+  async function login(extra = '', pick = false, renew = false) {
     if (!cfg().clientId) throw new Error("Renseigne d'abord l'ID d'application (client ID) dans Réglages.");
     const verifier = b64url(crypto.getRandomValues(new Uint8Array(32)));
     const challenge = b64url(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(verifier)));
     const st = b64url(crypto.getRandomValues(new Uint8Array(12)));
-    localStorage.setItem(PK, JSON.stringify({ verifier, st }));
+    localStorage.setItem(PK, JSON.stringify({ verifier, st, renew }));
     const p = new URLSearchParams({
       client_id: cfg().clientId, response_type: 'code', redirect_uri: redirectUri(), scope: extra ? `${SCOPE} ${extra}` : SCOPE,
       code_challenge: challenge, code_challenge_method: 'S256', state: st, response_mode: 'query'
@@ -32,6 +38,13 @@ const OneDrive = (() => {
 
   function logout() { [TK, AK, CK].forEach(k => localStorage.removeItem(k)); }
 
+  // Jeton d'actualisation périmé : on l'oublie, mais on garde le compte (login_hint pour la reconnexion automatique).
+  function dropRefresh() {
+    const t = tokens();
+    [AK, CK].forEach(k => localStorage.removeItem(k));
+    if (t) localStorage.setItem(TK, JSON.stringify({ user: t.user, exp: 0 }));
+  }
+
   async function tokenRequest(params) {
     const r = await fetch(`${authBase()}/token`, {
       method: 'POST', headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
@@ -39,9 +52,12 @@ const OneDrive = (() => {
     });
     const j = await r.json();
     if (!r.ok) { const e = new Error(j.error_description || j.error); e.invalid = r.status === 400; throw e; }
-    let user = tokens()?.user;
+    const prev = tokens();
+    let user = prev?.user;
     try { user = JSON.parse(atob(j.id_token.split('.')[1].replace(/-/g, '+').replace(/_/g, '/'))).preferred_username; } catch (_) { }
-    const t = { access: j.access_token, refresh: j.refresh_token, exp: Date.now() + (j.expires_in - 120) * 1000, user };
+    // Fin de vie du jeton d'actualisation : fixée à la connexion (page Microsoft), reprise telle quelle à chaque actualisation.
+    const rtExp = params.grant_type === 'authorization_code' ? Date.now() + RT_LIFE : prev?.rtExp || 0;
+    const t = { access: j.access_token, refresh: j.refresh_token || prev?.refresh, exp: Date.now() + (j.expires_in - 120) * 1000, user, rtExp };
     localStorage.setItem(TK, JSON.stringify(t));
     return t;
   }
@@ -57,7 +73,8 @@ const OneDrive = (() => {
     localStorage.removeItem(PK);
     if (!pk || pk.st !== u.searchParams.get('state')) throw new Error('Réponse de connexion invalide, réessaie.');
     await tokenRequest({ grant_type: 'authorization_code', code, redirect_uri: redirectUri(), code_verifier: pk.verifier });
-    return true;
+    // 'renew' : reconnexion automatique (pas une connexion choisie par la personne : le PIN reste demandé).
+    return pk.renew ? 'renew' : true;
   }
 
   async function accessToken() {
@@ -66,7 +83,7 @@ const OneDrive = (() => {
     if (t.exp > Date.now()) return t.access;
     if (!t.refresh) throw new NeedLogin();
     try { return (await tokenRequest({ grant_type: 'refresh_token', refresh_token: t.refresh })).access; }
-    catch (e) { if (e.invalid) { logout(); throw new NeedLogin(); } throw e; }   // hors ligne : on garde le jeton
+    catch (e) { if (e.invalid) { dropRefresh(); throw new NeedLogin(); } throw e; }   // hors ligne : on garde le jeton
   }
 
   // Jeton pour le serveur OVH (portée api://<client ID>/access_as_user, « Exposer une API » dans Entra),
@@ -85,11 +102,14 @@ const OneDrive = (() => {
     const j = await r.json();
     if (!r.ok) {
       const m = j.error_description || j.error || '';
+      // Connexion de plus de 24 h (ou mot de passe / MFA redemandé) : reconnexion, pas une erreur de synchro.
+      if (expiredGrant(m + ' ' + (j.error || ''))) { dropRefresh(); throw new NeedLogin(); }
       const e = new Error(m.split('\n')[0]);
       e.consent = /AADSTS65001|AADSTS500011|AADSTS70011|consent_required|interaction_required/.test(m + ' ' + (j.error || ''));
       throw e;
     }
     localStorage.setItem(key, JSON.stringify({ access: j.access_token, exp: Date.now() + (j.expires_in - 120) * 1000 }));
+    if (j.refresh_token) localStorage.setItem(TK, JSON.stringify({ ...tokens(), refresh: j.refresh_token }));
     return j.access_token;
   }
   async function apiToken() {
@@ -192,8 +212,21 @@ const OneDrive = (() => {
     try { return (await r.json()).name || name; } catch (_) { return name; }
   }
 
+  // Reconnexion automatique par la page Microsoft (session encore ouverte : retour immédiat, sans saisie).
+  // Au plus une fois toutes les 10 minutes, pour ne jamais tourner en boucle si Microsoft demande vraiment une saisie.
+  function reauth() {
+    if (!cfg().clientId || !navigator.onLine) return false;
+    const last = +sessionStorage.getItem(RK) || 0;
+    if (Date.now() - last < 10 * 60e3) return false;
+    sessionStorage.setItem(RK, String(Date.now()));
+    login('', false, true).catch(() => {});
+    return true;
+  }
+  // Connexion à renouveler bientôt (moins de 3 h) ou déjà périmée : à faire à l'ouverture de l'app, avant toute saisie.
+  const renewSoon = () => { const t = tokens(); return !!t && (!t.refresh || (!!t.rtExp && t.rtExp - Date.now() < 3 * 3600e3)); };
+
   return {
-    NeedLogin, login, logout, handleRedirect, get, put, list, mkdir, move, redirectUri, apiToken, calendar, hasDrive,
+    NeedLogin, login, logout, reauth, renewSoon, handleRedirect, get, put, list, mkdir, move, redirectUri, apiToken, calendar, hasDrive,
     // Page Microsoft pour autoriser l'agenda (une fois par personne), puis retour dans l'app.
     calendarConsent: () => login(CAL_SCOPE),
     configure(fn) { cfg = fn; },
