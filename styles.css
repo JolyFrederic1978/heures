@@ -265,7 +265,7 @@ button.btn.navbtn { display: block; width: 100%; margin: 4px 0 14px; background:
   background: var(--accent-soft); color: var(--accent); white-space: nowrap; }
 .pill.ok { background: color-mix(in srgb, var(--ok) 15%, transparent); color: var(--ok); }
 .pill.warn { background: color-mix(in srgb, var(--warn) 15%, transparent); color: var(--warn); }
-.topbar .pill { background: var(--bg); color: var(--muted); border: 1px solid var(--line); }
+.topbar .pill { cursor: pointer; background: var(--bg); color: var(--muted); border: 1px solid var(--line); }
 body.env-dev .topbar .pill { background: rgba(255,255,255,.2); color: #fff; border-color: transparent; }
 
 /* Tableau de bord PC (page Aujourd'hui ≥ 1100 px) : journée à gauche, barre latérale à droite. */

@@ -389,6 +389,23 @@ function setSync(kind, msg = '') {
   p.title = msg;
   if ($('#odStatus')) $('#odStatus').textContent = statusText();
 }
+// Bandeau cliquable : sur smartphone, pas de survol pour lire le message (title) ; un appui l'affiche en entier, avec « Réessayer ».
+$('#syncPill').setAttribute('role', 'button');
+$('#syncPill').tabIndex = 0;
+function showSyncStatus() {
+  if ($('#dlg').open) return;
+  const f = $('#dlgForm'), last = state?.lastSync
+    ? new Date(state.lastSync).toLocaleString('fr-BE', { day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit' }) : 'jamais';
+  f.innerHTML = `<h2>Synchronisation</h2>
+    <p class="${syncStatus.kind === 'err' ? 'pill bad' : ''}" style="display:block;white-space:normal;user-select:text;border-radius:10px;padding:8px 10px;font-size:13px">${esc(statusText())}</p>
+    <p class="small">Dernière synchro réussie : ${esc(last)}</p>
+    <div class="actions"><button class="btn" value="cancel">Fermer</button>
+      <button type="button" class="btn primary" id="syncRetry">Réessayer</button></div>`;
+  $('#syncRetry', f).onclick = () => { $('#dlg').close(); sync(); };
+  $('#dlg').showModal();
+}
+$('#syncPill').addEventListener('click', showSyncStatus);
+$('#syncPill').addEventListener('keydown', e => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); showSyncStatus(); } });
 const statusText = () => syncStatus.kind === 'ok'
   ? `Synchronisé à ${new Date(state.lastSync).toLocaleTimeString('fr-BE', { hour: '2-digit', minute: '2-digit' })}${srvOn() ? ' avec le serveur' : ' · fichiers Excel à jour'}`
   : (syncStatus.msg || $('#syncPill').textContent);
