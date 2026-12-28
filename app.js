@@ -389,6 +389,26 @@ function setSync(kind, msg = '') {
   p.title = msg;
   if ($('#odStatus')) $('#odStatus').textContent = statusText();
 }
+// Bandeau cliquable : sur smartphone, pas de survol pour lire le message (title) ; un appui l'affiche en entier, avec « Réessayer ».
+$('#syncPill').setAttribute('role', 'button');
+$('#syncPill').tabIndex = 0;
+function showSyncStatus() {
+  if ($('#dlg').open) return;
+  const f = $('#dlgForm'), last = state?.lastSync
+    ? new Date(state.lastSync).toLocaleString('fr-BE', { day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit' }) : 'jamais';
+  f.innerHTML = `<h2>Synchronisation</h2>
+    <p class="${syncStatus.kind === 'err' ? 'pill bad' : ''}" style="display:block;white-space:normal;user-select:text;border-radius:10px;padding:8px 10px;font-size:13px">${esc(statusText())}</p>
+    <p class="small">Dernière synchro réussie : ${esc(last)}</p>
+    <div class="actions"><button class="btn" value="cancel">Fermer</button>
+      <button type="button" class="btn primary" id="syncRetry">${syncStatus.kind === 'login' ? 'Se reconnecter' : 'Réessayer'}</button></div>`;
+  $('#syncRetry', f).onclick = () => {
+    $('#dlg').close();
+    if (syncStatus.kind === 'login' && OneDrive.configured()) OneDrive.login().catch(e => alert(e.message)); else sync();
+  };
+  $('#dlg').showModal();
+}
+$('#syncPill').addEventListener('click', showSyncStatus);
+$('#syncPill').addEventListener('keydown', e => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); showSyncStatus(); } });
 const statusText = () => syncStatus.kind === 'ok'
   ? `Synchronisé à ${new Date(state.lastSync).toLocaleTimeString('fr-BE', { hour: '2-digit', minute: '2-digit' })}${srvOn() ? ' avec le serveur' : ' · fichiers Excel à jour'}`
   : (syncStatus.msg || $('#syncPill').textContent);
@@ -426,6 +446,14 @@ async function publishExcel() {
     if (!r.ok) throw new Error(`${r.where === 'server' ? 'Serveur' : 'OneDrive'} (${r.status}) : écriture de ${path.split('/').pop()} impossible.`);
     state.published[k] = sig;
   }
+}
+
+// Connexion Microsoft de plus de 24 h : reconnexion automatique par la page Microsoft (sans saisie, session encore ouverte),
+// sauf si quelque chose est en cours de saisie (fenêtre ouverte, champ actif) ; sinon bandeau « Non connecté » comme avant.
+function needLogin() {
+  const typing = $('#dlg').open || /^(INPUT|TEXTAREA|SELECT)$/.test(document.activeElement?.tagName || '');
+  if (!locked && !typing && OneDrive.reauth()) { setSync('busy', 'Reconnexion à Microsoft 365…'); return; }
+  setSync('login', 'Session Microsoft expirée (limite de 24 h) : appuie ici sur « Se reconnecter ».'); render();
 }
 
 let syncing = false, syncAgain = false, syncTimer;
@@ -484,7 +512,7 @@ async function sync() {
     Achats.sync();                          // gère ses propres erreurs, affichées dans l'onglet Achats
     Taches.sync();                          // idem, onglet Tâches
   } catch (e) {
-    if (e instanceof OneDrive.NeedLogin) { setSync('login', 'Session expirée : reconnecte-toi.'); render(); }
+    if (e instanceof OneDrive.NeedLogin) needLogin();
     else setSync('err', e.message);
   } finally {
     syncing = false;
@@ -642,7 +670,7 @@ async function srvSync() {
     if (isAdmin() && mod('achats')) Achats.sync();      // achats de la société dans MySQL (achats.js, ?r=achats)
     if (mod('taches')) Taches.sync();
   } catch (e) {
-    if (e instanceof OneDrive.NeedLogin) { setSync('login', 'Session expirée : reconnecte-toi.'); render(); }
+    if (e instanceof OneDrive.NeedLogin) needLogin();
     else setSync(navigator.onLine ? 'err' : 'offline', e.message);
   } finally {
     syncing = false;
@@ -1989,7 +2017,8 @@ function viewSettings() {
       ${OneDrive.signedIn() ? `<p class="small muted">Compte : ${esc(OneDrive.user())}${srvOn() && state.srv.me?.societe ? ' · ' + esc(state.srv.me.societe) : ''}</p>` : ''}
       <div class="row">
         ${OneDrive.signedIn()
-          ? '<button class="btn" id="odSync">Synchroniser</button><button class="btn danger" id="odOut">Se déconnecter</button>'
+          ? (syncStatus.kind === 'login' ? '<button class="btn primary" id="odRe">Se reconnecter</button>' : '')
+            + '<button class="btn" id="odSync">Synchroniser</button><button class="btn danger" id="odOut">Se déconnecter</button>'
           : `<button class="btn primary" id="odIn" ${od.clientId ? '' : 'disabled'}>Se connecter à Microsoft 365</button>`}
       </div>
       <details style="margin-top:10px" ${od.clientId ? '' : 'open'}><summary class="small">Configuration${srvOn() ? ' (OneDrive : fichiers Excel, Prestations, Achats)' : ''}</summary>
@@ -2052,6 +2081,7 @@ function viewSettings() {
   };
   ['#odClient', '#odTenant', '#odFolder'].forEach(sel => $(sel).onchange = saveOd);
   if ($('#odIn')) $('#odIn').onclick = () => OneDrive.login().catch(e => alert(e.message));
+  if ($('#odRe')) $('#odRe').onclick = () => OneDrive.login().catch(e => alert(e.message));
   if ($('#odSync')) $('#odSync').onclick = () => { state.published = {}; sync(); };
   if ($('#odOut')) $('#odOut').onclick = () => { if (confirm('Se déconnecter ?\nLa copie locale de cet appareil est effacée ; tes données restent dans OneDrive.')) signOut(); };
   $$('input[name="bMode"]').forEach(x => x.onchange = async () => {
@@ -2717,8 +2747,14 @@ document.addEventListener('visibilitychange', () => {
   Compta.configure(() => ({ srv: srvOn(), admin: srvOn() && isAdmin(), mode: state.settings.billit?.mode, partyId: state.settings.billit?.[state.settings.billit?.mode || 'test']?.partyId }));
   if (mergeRemoteClients()) await DB.save(state);
   let justLoggedIn = false;
-  try { if ((justLoggedIn = await OneDrive.handleRedirect())) toast('Connecté'); }
-  catch (e) { alert('Connexion Microsoft : ' + e.message); }
+  let renewed = false;
+  try {
+    const r = await OneDrive.handleRedirect();
+    justLoggedIn = r === true; renewed = r === 'renew';
+    if (justLoggedIn) toast('Connecté');
+  } catch (e) { alert('Connexion Microsoft : ' + e.message); }
+  // Connexion bientôt périmée (24 h max chez Microsoft) : renouvelée dès l'ouverture, avant toute saisie, plutôt qu'en pleine synchro.
+  if (!justLoggedIn && !renewed && OneDrive.configured() && OneDrive.renewSoon() && OneDrive.reauth()) return;
   // PIN demandé à l'ouverture, sauf juste après une connexion Microsoft (permet de changer un code oublié).
   locked = !!state.settings.pin && OneDrive.signedIn() && !justLoggedIn;
   if (justLoggedIn) { state.pinFails = 0; await DB.save(state); }
